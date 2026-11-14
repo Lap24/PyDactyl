@@ -6,6 +6,7 @@ PyDactyl is an open-source hosting management panel inspired by [Pterodactyl](ht
 
 Whether you're hosting a Minecraft server, running Python applications, or managing an entire hosting infrastructure, PyDactyl aims to make everything easier from one centralized dashboard.
 
+
 ---
 
 ## ✨ Features
@@ -111,6 +112,22 @@ You can contribute by:
 PyDactyl is an open-source project. See the `LICENSE` file for licensing details.
 
 ---
+
+
+## 💬 Community & Support
+
+Have questions, need help, or want to stay up to date with PyDactyl?
+
+Join our Discord community!
+
+- 💬 Get help and support.
+- 📢 Follow project announcements and updates.
+- 💡 Suggest new features and improvements.
+- 🤝 Meet other PyDactyl users and developers.
+
+**[Join the PyDactyl Discord Server](https://discord.gg/ARgHx65Vef)**
+
+We'd love to have you in the community! 🐙
 
 
 ## 🔄 Long-Term Support
