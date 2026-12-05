@@ -22,8 +22,9 @@ Features
   * v2: stats fallback (psutil -> /proc -> docker), Fill v3 Paper installer, auto-restart on crash, autostart,
     Discord webhooks, 2FA (TOTP), login rate limiting, disk quotas, memory enforcement, extra allocations,
     file copy/move/pull-from-URL, egg import/export, impersonation, global activity log, DB backup, accent color
+  * v1.1.1: safer ZIP restore/extraction, upload path hardening, browser security headers, responsive admin navigation
 """
-import os, sys, re, io, json, time, uuid, shlex, shutil, signal, hashlib, secrets, sqlite3, zipfile
+import os, sys, re, io, json, time, uuid, shlex, shutil, signal, hashlib, secrets, sqlite3, zipfile, stat
 import tempfile, datetime, threading, collections, subprocess, functools, mimetypes
 import base64, hmac, struct, socket, ipaddress, urllib.request, urllib.parse, urllib.error, http.client
 from flask import (Flask, request, session, redirect, render_template, jsonify, send_file,
@@ -52,7 +53,7 @@ except Exception:
 # ----------------------------------------------------------------------------------------------
 PANEL_NAME = os.environ.get("PANEL_NAME", "PyDactyl")
 INSTALL_TIMEOUT = int(os.environ.get("INSTALL_TIMEOUT", "1200"))
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 HOST = os.environ.get("PANEL_HOST", "0.0.0.0")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -87,6 +88,8 @@ app.secret_key = SECRET
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+# Set PANEL_COOKIE_SECURE=1 when serving the panel over HTTPS (including a trusted reverse proxy).
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PANEL_COOKIE_SECURE", "0") == "1"
 
 ALL_PERMS = ["control", "files", "backups", "schedules", "startup", "settings"]
 
@@ -135,7 +138,8 @@ CREATE TABLE IF NOT EXISTS traffic(server_id INTEGER, month TEXT, rx INTEGER DEF
 
 
 def conn():
-    c = sqlite3.connect(DB_PATH, timeout=20)
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.execute("PRAGMA busy_timeout=30000")
     c.row_factory = sqlite3.Row
     return c
 
@@ -382,6 +386,8 @@ def seed_plans():
 
 def init_db(seed=True):
     c = conn()
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
     c.executescript(SCHEMA)
     c.commit()
     c.close()
@@ -1330,13 +1336,74 @@ def create_backup(srv, name=None):
     return True, bid
 
 
+def safe_extract_zip(zf, dest, max_bytes=None):
+    """Extract regular files only, rejecting traversal, symlink entries and oversized archives."""
+    root = os.path.realpath(dest)
+    entries = []
+    total = 0
+    for info in zf.infolist():
+        name = (info.filename or "").replace("\\", "/")
+        if not name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+            raise ValueError("Archive contains an unsafe path.")
+        parts = [part for part in name.split("/") if part not in ("", ".")]
+        if not parts:
+            continue
+        if any(part == ".." for part in parts):
+            raise ValueError("Archive contains a path outside the server directory.")
+        target = os.path.realpath(os.path.join(root, *parts))
+        try:
+            inside = os.path.commonpath((root, target)) == root
+        except ValueError:
+            inside = False
+        if not inside:
+            raise ValueError("Archive contains a path outside the server directory.")
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == stat.S_IFLNK:
+            raise ValueError("Archive contains a symbolic link; extraction was refused.")
+        is_dir = info.is_dir() or name.endswith("/")
+        if not is_dir:
+            total += max(0, int(info.file_size))
+            if max_bytes is not None and total > max_bytes:
+                raise ValueError("Archive exceeds the available storage limit.")
+        entries.append((info, target, is_dir))
+
+    os.makedirs(root, exist_ok=True)
+    extracted = 0
+    for info, target, is_dir in entries:
+        if is_dir:
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as out:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                extracted += len(chunk)
+                if max_bytes is not None and extracted > max_bytes:
+                    raise ValueError("Archive exceeds the available storage limit.")
+                out.write(chunk)
+
+
 def restore_backup(srv, b):
     root = server_dir(srv)
-    for e in os.listdir(root):
-        p = os.path.join(root, e)
-        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
-    with zipfile.ZipFile(os.path.join(BACKUPS_DIR, b["uuid"] + ".zip")) as z:
-        z.extractall(root)
+    stage = tempfile.mkdtemp(prefix="pydactyl-restore-", dir=DATA_DIR)
+    content = os.path.join(stage, "content")
+    os.makedirs(content)
+    limit = (srv["disk"] or 0) * 1048576 or None
+    try:
+        archive = os.path.join(BACKUPS_DIR, b["uuid"] + ".zip")
+        with zipfile.ZipFile(archive) as z:
+            safe_extract_zip(z, content, limit)
+        previous = os.path.join(stage, "previous")
+        os.replace(root, previous)
+        try:
+            os.replace(content, root)
+        except Exception:
+            os.replace(previous, root)
+            raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1694,6 +1761,17 @@ def csrf_protect():
         t = request.headers.get("X-CSRF-Token") or request.form.get("_csrf")
         if not t or not secrets.compare_digest(t, session["csrf"]):
             abort(400, "CSRF token mismatch. Reload the page.")
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 
 @app.context_processor
@@ -2256,11 +2334,20 @@ def api_delete(ident):
 def api_upload(ident):
     srv, _ = get_srv(ident, "files")
     check_quota(srv, request.content_length or 0)
-    base = spath(srv, request.form.get("path", "/"))
+    rel = request.form.get("path", "/")
+    base = spath(srv, rel)
+    if not os.path.isdir(base):
+        abort(404)
     for f in request.files.getlist("files"):
-        name = os.path.basename(f.filename)
-        if name:
-            f.save(os.path.join(base, name))
+        name = (f.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if name in ("", ".", ".."):
+            continue
+        target = os.path.join(base, name)
+        if os.path.islink(target):
+            abort(403, "Refusing to overwrite a symbolic link.")
+        if os.path.isdir(target):
+            abort(400, "A folder already exists with that name.")
+        f.save(target)
     DISK_CACHE.pop(srv["id"], None)
     log_activity("file:upload", srv["id"])
     return jsonify(ok=True)
@@ -2283,12 +2370,14 @@ def api_decompress(ident):
     d = request.get_json(force=True)
     p = spath(srv, d["path"].rstrip("/") + "/" + d["name"])
     dest = spath(srv, d["path"])
-    with zipfile.ZipFile(p) as z:
-        for m in z.namelist():
-            t = os.path.realpath(os.path.join(dest, m))
-            if not t.startswith(os.path.realpath(dest)):
-                abort(403)
-        z.extractall(dest)
+    lim = (srv["disk"] or 0) * 1048576
+    remaining = max(0, lim - dir_size(server_dir(srv))) if lim else None
+    try:
+        with zipfile.ZipFile(p) as z:
+            safe_extract_zip(z, dest, remaining)
+    except (ValueError, zipfile.BadZipFile, OSError) as e:
+        abort(400, "Archive could not be safely extracted: %s" % e)
+    DISK_CACHE.pop(srv["id"], None)
     return jsonify(ok=True)
 
 
@@ -2965,8 +3054,12 @@ def backup_create_any(srv, name=None):
 
 def backup_restore_any(srv, b):
     if srv["node_local"]:
-        restore_backup(srv, b)
-        return True, "ok"
+        try:
+            restore_backup(srv, b)
+            DISK_CACHE.pop(srv["id"], None)
+            return True, "ok"
+        except (OSError, ValueError, zipfile.BadZipFile) as e:
+            return False, "Backup restore failed: %s" % e
     node = node_row(srv["node_id"])
     st, j = node_json(node, "POST", "/api/node/backup/restore", {"id": srv["id"], "uuid": b["uuid"]}, timeout=900)
     return (st == 200 and bool(j.get("ok"))), j.get("error", "Restore failed.")
@@ -3223,11 +3316,15 @@ def node_backup_restore():
     srv = full_server(int(d["id"])) or abort(404)
     if proc_of(srv["id"]).state != "offline":
         return jsonify(ok=False, error="Stop the server before restoring a backup.")
-    b = q("select * from backups where uuid=?", (d["uuid"],), one=True)
+    b = q("select * from backups where uuid=? and server_id=?", (d["uuid"], srv["id"]), one=True)
     if not b:
         return jsonify(ok=False, error="Backup not found on the node.")
-    restore_backup(srv, b)
-    return jsonify(ok=True)
+    try:
+        restore_backup(srv, b)
+        DISK_CACHE.pop(srv["id"], None)
+        return jsonify(ok=True)
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        return jsonify(ok=False, error="Backup restore failed: %s" % e), 400
 
 
 @app.route("/api/node/backup/delete", methods=["POST"])
@@ -4308,7 +4405,7 @@ nav.top .brand{font-weight:700;font-size:18px;color:#fff;margin-right:auto}
 nav.top a{color:#b6c3d1;display:flex;align-items:center;height:52px;padding:0 6px;border-bottom:2px solid transparent}
 nav.top a:hover{color:#fff;text-decoration:none;border-color:var(--pri)}
 .wrap{max-width:1180px;margin:20px auto;padding:0 16px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:16px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:16px;margin-bottom:16px;overflow-x:auto}
 .card h3{margin:0 0 12px;font-size:15px;color:#fff}
 .tabs{display:flex;flex-wrap:wrap;gap:2px;background:var(--nav);border-radius:6px 6px 0 0;padding:0 8px;margin-top:8px;overflow:auto}
 .tabs a{color:var(--mut);padding:13px 14px;border-bottom:2px solid transparent;white-space:nowrap}
@@ -4318,6 +4415,7 @@ nav.top a:hover{color:#fff;text-decoration:none;border-color:var(--pri)}
 .btn.warn{background:#d68910}.btn.err{background:var(--err)}.btn.sm{padding:3px 9px;font-size:12px}.btn:disabled{opacity:.4}
 input,select,textarea{background:#151c24;border:1px solid var(--bd);color:var(--tx);border-radius:4px;padding:8px 10px;font:inherit;width:100%}
 input:focus,select:focus,textarea:focus{outline:0;border-color:var(--pri)}
+:focus-visible{outline:2px solid var(--pri);outline-offset:2px}
 label{display:block;margin:10px 0 4px;color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 input[type=checkbox]{width:auto}
 table{width:100%;border-collapse:collapse}th{text-align:left;color:var(--mut);font-size:12px;text-transform:uppercase;padding:8px}
@@ -4342,6 +4440,17 @@ canvas{width:100%;height:70px;display:block}
 .modal.on{display:flex}.modal .box{background:var(--card);border:1px solid var(--bd);border-radius:8px;width:min(1000px,94vw);padding:16px}
 .modal textarea{height:60vh;font:13px Consolas,Menlo,monospace;white-space:pre;tab-size:4}
 .muted{color:var(--mut)}.right{text-align:right}.pill{background:#374454;border-radius:10px;padding:1px 8px;font-size:12px}
+.console-grid{grid-template-columns:minmax(0,2.2fr) minmax(260px,1fr)}
+@media(max-width:800px){
+ nav.top{height:auto;min-height:52px;padding:0 12px;gap:8px;flex-wrap:wrap}
+ nav.top .brand{width:100%;height:42px;margin-right:0}
+ nav.top a{height:40px;padding:0 4px}
+ .srow{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:12px}
+ .srow>div:first-child{grid-column:1/-1;min-width:0;overflow-wrap:anywhere}
+ .console-grid{grid-template-columns:1fr!important}
+ #term{height:55vh;min-height:300px}
+}
+@media(max-width:480px){.wrap{padding:0 10px}.card{padding:12px}.srow{font-size:13px}}
 """
 
 ADMIN_CSS = """
@@ -4351,7 +4460,8 @@ a{color:#3c8dbc;text-decoration:none}
 header.mh{background:#3c8dbc;height:50px;display:flex;align-items:center;color:#fff;position:fixed;top:0;left:0;right:0;z-index:5}
 header.mh .logo{width:230px;background:#367fa9;height:50px;line-height:50px;text-align:center;font-size:20px;font-weight:600}
 header.mh .sp{flex:1}header.mh a{color:#fff;padding:0 15px}
-aside{background:#222d32;position:fixed;top:50px;bottom:0;width:230px;padding-top:6px;overflow:auto}
+.navtoggle{display:none;background:transparent;border:0;color:#fff;font-size:20px;height:50px;padding:0 14px;cursor:pointer}
+aside{background:#222d32;position:fixed;top:50px;bottom:0;width:230px;padding-top:6px;overflow:auto;z-index:6}
 aside .hd{color:#4b646f;background:#1a2226;padding:10px 15px;font-size:12px}
 aside a{display:block;padding:12px 15px;color:#b8c7ce;border-left:3px solid transparent}
 aside a:hover,aside a.on{color:#fff;background:#1e282c;border-left-color:#3c8dbc;text-decoration:none}
@@ -4360,13 +4470,14 @@ main h1{font-size:24px;font-weight:400;margin:0 0 4px}main h1 small{font-size:14
 .box{background:#fff;border-top:3px solid #d2d6de;border-radius:3px;margin:15px 0;box-shadow:0 1px 1px rgba(0,0,0,.1)}
 .box.pri{border-top-color:#3c8dbc}.box.ok{border-top-color:#00a65a}.box.warn{border-top-color:#f39c12}.box.err{border-top-color:#dd4b39}
 .box .bh{padding:10px;border-bottom:1px solid #f4f4f4;font-size:18px;display:flex;align-items:center;justify-content:space-between}
-.box .bb{padding:10px}.box .bf{padding:10px;border-top:1px solid #f4f4f4;background:#fff}
+.box .bb{padding:10px;overflow-x:auto}.box .bf{padding:10px;border-top:1px solid #f4f4f4;background:#fff}
 .sb{display:grid;grid-template-columns:repeat(4,1fr);gap:15px;margin-top:15px}
 .sb div{color:#fff;border-radius:2px;padding:10px;box-shadow:0 1px 1px rgba(0,0,0,.1)}.sb b{font-size:38px;display:block}
 table{width:100%;border-collapse:collapse}th{text-align:left;padding:8px;border-bottom:2px solid #f4f4f4}
 td{padding:8px;border-top:1px solid #f4f4f4;vertical-align:middle}
 input,select,textarea{width:100%;padding:6px 12px;border:1px solid #d2d6de;border-radius:0;font:inherit;background:#fff}
 input:focus,select:focus,textarea:focus{border-color:#3c8dbc;outline:0}input[type=checkbox]{width:auto}
+:focus-visible{outline:2px solid #3c8dbc;outline-offset:2px}
 label{display:block;font-weight:700;margin:10px 0 3px}.btn{display:inline-block;background:#3c8dbc;color:#fff;border:1px solid #367fa9;
 padding:6px 12px;border-radius:3px;cursor:pointer;font-size:14px}.btn:hover{background:#367fa9;text-decoration:none}
 .btn.ok{background:#00a65a;border-color:#008d4c}.btn.err{background:#dd4b39;border-color:#d73925}.btn.warn{background:#f39c12;border-color:#e08e0b}
@@ -4375,7 +4486,13 @@ padding:6px 12px;border-radius:3px;cursor:pointer;font-size:14px}.btn:hover{back
 .lbl{display:inline-block;padding:.2em .6em;font-size:75%;font-weight:700;color:#fff;border-radius:.25em;background:#777}
 .lbl.g{background:#00a65a}.lbl.r{background:#dd4b39}.lbl.y{background:#f39c12}.lbl.b{background:#3c8dbc}
 .g2{display:grid;grid-template-columns:1fr 1fr;gap:15px}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}
-@media(max-width:900px){aside{display:none}main{margin-left:0}.g2,.g3,.sb{grid-template-columns:1fr}}
+@media(max-width:900px){
+ aside{display:block;transform:translateX(-100%);transition:transform .18s ease}
+ body.nav-open aside{transform:translateX(0)}
+ main{margin-left:0}.g2,.g3,.sb{grid-template-columns:1fr}
+ .navtoggle{display:block}header.mh .logo{width:auto;min-width:0;padding:0 10px;font-size:17px}
+}
+@media(prefers-reduced-motion:reduce){aside{transition:none}}
 textarea.code{font-family:Consolas,Menlo,monospace;font-size:12px;height:260px}
 """
 
@@ -4448,7 +4565,7 @@ T["server_base.html"] = """{% extends 'client_base.html' %}{% block title %}{{sr
 <div style="height:16px"></div>{% block sbody %}{% endblock %}{% endblock %}"""
 
 T["console.html"] = """{% extends 'server_base.html' %}{% block sbody %}
-<div class="grid" style="grid-template-columns:2.2fr 1fr">
+<div class="grid console-grid">
 <div><div id=banner class="alert danger" style="display:none"></div>
 <div style="display:flex;gap:6px;margin-bottom:6px"><button class="btn g sm" onclick="term.innerHTML=''">Clear</button>
 <a class="btn g sm" href="/api/server/{{srv.short}}/console/download">Download log</a></div><div id=term></div><input id=cmd class=mono placeholder="Type a command and press Enter..." {{'disabled' if 'control' not in perms}}></div>
@@ -4639,7 +4756,7 @@ T["account.html"] = """{% extends 'client_base.html' %}{% block body %}<h2 style
 # ---- ADMIN TEMPLATES -------------------------------------------------------------------------
 T["admin_base.html"] = """<!doctype html><html><head><meta charset=utf-8><title>{{panel_name}} - Admin</title>
 <meta name=viewport content="width=device-width,initial-scale=1"><style>""" + ADMIN_CSS + """</style></head><body>
-<header class=mh><div class=logo>{{panel_name}}</div><div class=sp></div><a href="/">Exit Admin</a><a href="/auth/logout">Logout</a></header>
+<header class=mh><button class=navtoggle id=navtoggle type=button aria-label="Toggle admin navigation" aria-expanded=false onclick="document.body.classList.toggle('nav-open');this.setAttribute('aria-expanded',document.body.classList.contains('nav-open'))">&#9776;</button><div class=logo>{{panel_name}}</div><div class=sp></div><a href="/">Exit Admin</a><a href="/auth/logout">Logout</a></header>
 <aside><div class=hd>BASIC ADMINISTRATION</div>
 <a class="{{'on' if nav=='index'}}" href="/admin">Overview</a><a class="{{'on' if nav=='settings'}}" href="/admin/settings">Settings</a><a class="{{'on' if nav=='activity'}}" href="/admin/activity">Activity Log</a><a class="{{'on' if nav=='api'}}" href="/admin/api">API Keys</a>
 <div class=hd>MANAGEMENT</div><a class="{{'on' if nav=='servers'}}" href="/admin/servers">Servers</a>
@@ -4648,7 +4765,7 @@ T["admin_base.html"] = """<!doctype html><html><head><meta charset=utf-8><title>
 <a class="{{'on' if nav=='nests'}}" href="/admin/nests">Nests &amp; Eggs</a></aside>
 <main>{% for c,m in get_flashed_messages(with_categories=true) %}<div class="alert {{c}}">{{m}}</div>{% endfor %}
 {% block body %}{% endblock %}</main>
-<script>function ask(m){return confirm(m||'Are you sure?')}</script></body></html>"""
+<script>function ask(m){return confirm(m||'Are you sure?')}document.querySelectorAll('aside a').forEach(a=>a.addEventListener('click',()=>{document.body.classList.remove('nav-open');const b=document.getElementById('navtoggle');if(b)b.setAttribute('aria-expanded','false')}))</script></body></html>"""
 
 T["a_index.html"] = """{% extends 'admin_base.html' %}{% block body %}<h1>Administrative Overview <small>A quick glance at your system.</small></h1>
 <div class=sb><div style="background:#00c0ef"><b>{{st.servers}}</b>Servers ({{running}} running)</div><div style="background:#00a65a"><b>{{st.users}}</b>Users</div>
@@ -4807,7 +4924,7 @@ T["terminal.html"] = """{% extends 'server_base.html' %}{% block sbody %}
 {% if 'control' in perms %}<div style="display:flex;gap:6px"><button class="btn ok sm" onclick="pw('start')">Start terminal</button><button class="btn warn sm" onclick="pw('restart')">Restart</button>
 <button class="btn g sm" onclick="pw('stop')">Exit</button><button class="btn err sm" onclick="pw('kill')">Kill</button></div>{% endif %}</div>
 <div id=banner class="alert danger" style="display:none"></div>
-<div id=xt style="height:480px;background:#0e1319;border-radius:6px;padding:6px"></div>
+<div id=xt style="height:min(60vh,640px);min-height:320px;background:#0e1319;border-radius:6px;padding:6px"></div>
 <div id=fb style="display:none"><pre id=fbout class=mono style="background:#0e1319;height:440px;overflow:auto;margin:0;padding:8px;white-space:pre-wrap"></pre>
 <input id=fbin class=mono placeholder="Simple mode (xterm.js could not load): type a command and press Enter"></div></div>
 <div class="grid g4"><div class=stat><span>CPU</span><b id=cpu>0%</b></div><div class=stat><span>Memory</span><b id=mem>0 B</b></div>
